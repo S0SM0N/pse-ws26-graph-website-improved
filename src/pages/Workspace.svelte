@@ -4,6 +4,7 @@
   import GraphView from '../components/GraphView.svelte';
   import TableView from '../components/TableView.svelte';
   import PlotView from '../components/PlotView.svelte';
+  import CollapsibleColumn from '../components/CollapsibleColumn.svelte';
   import { router } from '../lib/router.svelte';
   import { workspace } from '../lib/store/workspace.svelte';
   import { exportGraphsAsZip } from '../lib/io/exportGraphs';
@@ -34,6 +35,38 @@
     }
   }
 
+  // ---------------------------------------------------------------- column layout (persisted)
+
+  interface ColumnState {
+    width: number;
+    collapsed: boolean;
+  }
+  type Layout = { datasets: ColumnState; params: ColumnState };
+  const LAYOUT_KEY = 'iceberg.layout.v1';
+  const DEFAULT_LAYOUT: Layout = { datasets: { width: 240, collapsed: false }, params: { width: 340, collapsed: false } };
+
+  function loadLayout(): Layout {
+    try {
+      const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? 'null');
+      if (saved?.datasets && saved?.params) return { datasets: { ...DEFAULT_LAYOUT.datasets, ...saved.datasets }, params: { ...DEFAULT_LAYOUT.params, ...saved.params } };
+    } catch {
+      /* ignore corrupt storage */
+    }
+    return structuredClone(DEFAULT_LAYOUT);
+  }
+
+  let layout = $state(loadLayout());
+  $effect(() => {
+    const snap = $state.snapshot(layout);
+    try {
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify(snap));
+    } catch {
+      /* storage unavailable */
+    }
+  });
+
+  const graphCount = $derived(ds?.graphs.length ?? 0);
+
   function onWindowClick(e: MouseEvent) {
     if (exportOpen && !(e.target as HTMLElement).closest('.export')) exportOpen = false;
   }
@@ -42,8 +75,30 @@
 <svelte:window onclick={onWindowClick} />
 
 <div class="workspace">
-  <DatasetSidebar />
-  <GeneratorPanel {model} onmodelchange={(m) => router.go(`/workspace/${m}`)} />
+  <CollapsibleColumn
+    title="Data sets"
+    badge={ds ? `${ds.name} · ${graphCount} graph${graphCount === 1 ? '' : 's'}` : undefined}
+    width={layout.datasets.width}
+    collapsed={layout.datasets.collapsed}
+    minWidth={180}
+    maxWidth={480}
+    onresize={(w) => (layout.datasets.width = w)}
+    ontoggle={(c) => (layout.datasets.collapsed = c)}
+  >
+    <DatasetSidebar />
+  </CollapsibleColumn>
+  <CollapsibleColumn
+    title="Parameters"
+    badge={model === 'IMPORT' ? 'Import' : model}
+    width={layout.params.width}
+    collapsed={layout.params.collapsed}
+    minWidth={260}
+    maxWidth={620}
+    onresize={(w) => (layout.params.width = w)}
+    ontoggle={(c) => (layout.params.collapsed = c)}
+  >
+    <GeneratorPanel {model} onmodelchange={(m) => router.go(`/workspace/${m}`)} />
+  </CollapsibleColumn>
 
   <section class="main">
     <div class="toolbar">
@@ -96,13 +151,13 @@
 
 <style>
   .workspace {
-    display: grid;
-    grid-template-columns: 240px 340px minmax(0, 1fr);
+    display: flex;
     height: 100%;
     min-height: 0;
   }
 
   .main {
+    flex: 1;
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -167,16 +222,27 @@
     position: relative;
   }
 
-  @media (max-width: 1100px) {
-    .workspace {
-      grid-template-columns: 200px 310px minmax(0, 1fr);
-    }
-  }
-
   @media (max-width: 850px) {
     .workspace {
-      grid-template-columns: 1fr;
+      flex-direction: column;
       height: auto;
+    }
+    .workspace > :global(.column) {
+      width: auto !important;
+      max-height: 70vh;
+    }
+    .workspace > :global(.column .handle) {
+      display: none;
+    }
+    .workspace > :global(.rail) {
+      width: auto;
+      flex-direction: row;
+      padding: 0.5rem 0.9rem;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+    }
+    .workspace > :global(.rail span) {
+      writing-mode: horizontal-tb;
     }
     .view {
       min-height: 70vh;
