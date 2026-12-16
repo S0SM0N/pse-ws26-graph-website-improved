@@ -1,0 +1,73 @@
+stages:
+  - wasm
+  - test
+  - build
+  - deploy
+
+variables:
+  GIT_SUBMODULE_STRATEGY: none
+
+build_wasm:
+  stage: wasm
+  image: emscripten/emsdk:3.1.64
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends python3-pip
+    - pip3 install --no-cache-dir "cmake>=3.28,<4.0"
+  script:
+    - emcmake cmake -B build -S wasm -DCMAKE_BUILD_TYPE=Release
+    - cmake --build build -j"$(nproc)"
+  artifacts:
+    paths:
+      - src/lib/wasm/
+    expire_in: 7 days
+
+unit_tests:
+  stage: test
+  image: node:22
+  needs: []
+  script:
+    - npm ci --prefer-offline
+    - npm test
+
+typecheck:
+  stage: test
+  image: node:22
+  needs: [build_wasm]
+  script:
+    - npm ci --prefer-offline
+    - npm run check
+
+build_svelte_app:
+  stage: build
+  image: node:22
+  needs: [build_wasm, unit_tests]
+  script:
+    - npm ci --prefer-offline
+    - npm run build
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 7 days
+
+deploy_to_server:
+  stage: deploy
+  image: alpine:3.20
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+    DEPLOY_HOST: kobert.dev
+    DEPLOY_PORT: "222"
+    DEPLOY_USER: tigergraphs
+    DEPLOY_PATH: /srv/tiger-graphs
+  needs: [build_svelte_app]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  before_script:
+    - apk add --no-cache openssh-client rsync
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - test -n "$SSH_PRIVATE_KEY_B64" || { echo "SSH_PRIVATE_KEY_B64 is not available to this pipeline"; exit 1; }
+    - echo "$SSH_PRIVATE_KEY_B64" | base64 -d > ~/.ssh/id_ed25519
+    - chmod 600 ~/.ssh/id_ed25519
+    - ssh-keyscan -p "$DEPLOY_PORT" "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+  script:
+    - test -d dist
+    - rsync -az --delete -e "ssh -p $DEPLOY_PORT" dist/ "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
