@@ -16,7 +16,7 @@
 <div class="app">
   <header class="app-header">
     <a href="#/" class="brand" aria-label="ICEBERG home">
-      <img src="/iceberg.png" alt="" />
+      <img src={`${import.meta.env.BASE_URL}iceberg.png`} alt="" />
       <span class="name">ICEBERG</span>
       <span class="tagline">Interactive Client-Side Environment for Building and Exploring Random Graphs</span>
     </a>

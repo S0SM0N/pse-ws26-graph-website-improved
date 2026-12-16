@@ -1,12 +1,16 @@
 <script lang="ts">
-  import { SvelteSet } from 'svelte/reactivity';
+  import { untrack } from 'svelte';
+  import ParamSpecField from './ParamSpecField.svelte';
+  import NumberInput from './NumberInput.svelte';
+  import { MODELS, MODEL_IDS, estimateEdges } from '../lib/models';
   import {
-    MODELS, MODEL_IDS, defaultParams, estimateEdges, validateParams, type ModelDef, type ParamDef,
-  } from '../lib/models';
-  import { parseParameterFile, toParameterFile } from '../lib/io/params';
+    cartesian, defaultSpec, fixedSpec, specFromJSON, specToJSON, specsEqual, validateSpec,
+    type GenModel, type ModelSpec, type ParamSpec,
+  } from '../lib/spec';
+  import { parseSpecFile, toSpecFile } from '../lib/io/params';
   import { downloadText, safeFileName } from '../lib/io/download';
   import { workspace } from '../lib/store/workspace.svelte';
-  import type { GraphModel, ParamValues } from '../lib/types';
+  import type { GraphModel } from '../lib/types';
 
   interface Props {
     model: GraphModel;
@@ -14,107 +18,93 @@
   }
   let { model, onmodelchange }: Props = $props();
 
-  type GenModel = ModelDef['id'];
-  const STORAGE_KEY = 'iceberg.form.v1';
+  const STORAGE_KEY = 'iceberg.spec.v2';
 
-  // ---------------------------------------------------------------- form state (per model, persisted)
+  // ---------------------------------------------------------------- draft specs (per model, persisted)
 
-  function loadForm(): Record<GenModel, ParamValues> {
-    const base = Object.fromEntries(MODEL_IDS.map((id) => [id, defaultParams(id)])) as Record<GenModel, ParamValues>;
+  function loadDrafts(): Record<GenModel, ModelSpec> {
+    let saved: Record<string, unknown> = {};
     try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
-      for (const id of MODEL_IDS) {
-        if (saved[id]) {
-          const parsed = parseParameterFile({ format: 'iceberg-params', version: 1, model: id, params: saved[id] }, id);
-          base[id] = { ...base[id], ...parsed.params } as ParamValues;
-        }
-      }
+      saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
     } catch {
-      /* ignore */
+      /* ignore corrupt storage */
     }
-    return base;
+    return Object.fromEntries(MODEL_IDS.map((id) => [id, saved[id] ? specFromJSON(id, saved[id]) : defaultSpec(id)])) as Record<GenModel, ModelSpec>;
   }
 
-  let forms = $state(loadForm());
-  const randomSeeds = Object.fromEntries(
-    MODEL_IDS.map((id) => [id, new SvelteSet(MODELS[id].params.filter((p) => p.kind === 'seed').map((p) => p.key))]),
-  ) as Record<GenModel, SvelteSet<string>>;
+  let drafts = $state(loadDrafts());
 
   $effect(() => {
-    const snapshot = $state.snapshot(forms) as Record<GenModel, ParamValues>;
-    const serialisable = Object.fromEntries(MODEL_IDS.map((id) => [id, toParameterFile(id, snapshot[id]).params]));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(serialisable));
+    const snap = $state.snapshot(drafts) as Record<GenModel, ModelSpec>;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(MODEL_IDS.map((id) => [id, specToJSON(snap[id])]))));
   });
 
   const genModel = $derived(model === 'IMPORT' ? null : (model as GenModel));
   const def = $derived(genModel ? MODELS[genModel] : null);
-  const values = $derived(genModel ? forms[genModel] : null);
-  const errors = $derived(genModel && values ? validateParams(genModel, values) : {});
-  const hasErrors = $derived(Object.keys(errors).length > 0);
+  const draft = $derived(genModel ? drafts[genModel] : null);
 
-  let label = $state('');
-  let advancedOpen = $state(false);
-  let sweepEnabled = $state(false);
-  let sweepKey = $state('n');
-  let sweepFrom = $state(1000);
-  let sweepTo = $state(10000);
-  let sweepSteps = $state(5);
-  let repetitions = $state(1);
-
-  const sweepable = $derived(def?.params.filter((p) => p.kind === 'int' || p.kind === 'float') ?? []);
+  // When the data set or model changes, show the spec that is applied there (if any).
+  let syncedFor = '';
   $effect(() => {
-    if (sweepable.length && !sweepable.some((p) => p.key === sweepKey)) sweepKey = sweepable[0].key;
-  });
-
-  const sweepError = $derived.by(() => {
-    if (!sweepEnabled || !genModel || !values) return null;
-    const p = sweepable.find((x) => x.key === sweepKey);
-    if (!p) return 'Choose a parameter.';
-    if (!Number.isInteger(sweepSteps) || sweepSteps < 2 || sweepSteps > 200) return 'Steps must be an integer between 2 and 200.';
-    for (const v of [sweepFrom, sweepTo]) {
-      const e = validateParams(genModel, { ...values, [sweepKey]: v })[sweepKey];
-      if (e) return `${p.label}: ${e}`;
-    }
-    return null;
-  });
-
-  const repError = $derived(!Number.isInteger(repetitions) || repetitions < 1 || repetitions > 100 ? 'Repetitions must be 1–100.' : null);
-  const totalGraphs = $derived((sweepEnabled ? sweepSteps : 1) * (repetitions || 1));
-
-  const edgeEstimate = $derived.by(() => {
-    if (!genModel || !values || hasErrors) return 0;
-    if (sweepEnabled && !sweepError) {
-      return Math.max(
-        estimateEdges(genModel, { ...values, [sweepKey]: sweepFrom }),
-        estimateEdges(genModel, { ...values, [sweepKey]: sweepTo }),
-      );
-    }
-    return estimateEdges(genModel, values);
-  });
-
-  const canGenerate = $derived(!!genModel && !hasErrors && !workspace.job && !(sweepEnabled && sweepError) && !repError);
-
-  async function generate() {
-    if (!genModel || !values || !canGenerate) return;
-    if (edgeEstimate > 20_000_000 && !confirm(`This will create roughly ${Math.round(edgeEstimate / 1e6)} million edges per graph, which may exhaust browser memory. Continue?`)) return;
-    await workspace.generate(genModel, $state.snapshot(values) as ParamValues, randomSeeds[genModel], {
-      sweep: sweepEnabled ? { key: sweepKey, from: sweepFrom, to: sweepTo, steps: sweepSteps } : undefined,
-      repetitions,
-      label,
+    const key = `${workspace.activeDatasetId}|${genModel}`;
+    if (!genModel || !workspace.loaded || key === syncedFor) return;
+    syncedFor = key;
+    untrack(() => {
+      const applied = workspace.appliedSpec(workspace.activeDatasetId, genModel);
+      if (applied) drafts[genModel] = applied;
     });
+  });
+
+  // ---------------------------------------------------------------- derived state
+
+  const snapshot = $derived(draft ? ($state.snapshot(draft) as ModelSpec) : null);
+  const validation = $derived(genModel && snapshot ? validateSpec(genModel, snapshot) : null);
+  const valid = $derived(!!validation && Object.keys(validation.errors).length === 0 && !validation.global);
+  const applied = $derived(genModel ? workspace.appliedSpec(workspace.activeDatasetId, genModel) : undefined);
+  const dirty = $derived(!!snapshot && !specsEqual(snapshot, applied));
+  const plan = $derived(valid && genModel && snapshot ? workspace.plan(workspace.activeDatasetId, genModel, snapshot) : null);
+  const changes = $derived(plan ? plan.create.length + plan.remove.length : 0);
+  const otherModelGraphs = $derived(workspace.activeDataset?.graphs.filter((g) => g.model !== genModel).length ?? 0);
+
+  const maxEdges = $derived.by(() => {
+    if (!valid || !genModel || !snapshot) return 0;
+    let max = 0;
+    for (const v of cartesian(genModel, snapshot)) max = Math.max(max, estimateEdges(genModel, v));
+    return max;
+  });
+
+  // ---------------------------------------------------------------- actions
+
+  function setParam(key: string, spec: ParamSpec) {
+    if (genModel) drafts[genModel].params[key] = spec;
+  }
+
+  function setRandom(key: string, on: boolean) {
+    if (!genModel) return;
+    const seeds = drafts[genModel].randomSeeds.filter((k) => k !== key);
+    drafts[genModel].randomSeeds = on ? [...seeds, key] : seeds;
+  }
+
+  async function generate(resample = false) {
+    if (!genModel || !snapshot || !valid || workspace.job) return;
+    if (maxEdges > 20_000_000 && !confirm(`The largest graph will have roughly ${Math.round(maxEdges / 1e6)} million edges, which may exhaust browser memory. Continue?`)) return;
+    if (resample && !confirm(`Regenerate all ${plan?.combos.length ?? 0} ${genModel} graphs of this data set with new random seeds?`)) return;
+    await workspace.apply(genModel, snapshot, { resample });
   }
 
   function reset() {
-    if (genModel) forms[genModel] = defaultParams(genModel);
+    if (genModel) drafts[genModel] = defaultSpec(genModel);
+  }
+
+  function revert() {
+    if (genModel && applied) drafts[genModel] = applied;
   }
 
   const activeSameModel = $derived(workspace.activeGraph?.model === genModel ? workspace.activeGraph : null);
 
   function loadFromActive() {
     if (!genModel || !activeSameModel) return;
-    forms[genModel] = { ...defaultParams(genModel), ...$state.snapshot(activeSameModel.params) } as ParamValues;
-    // Exact reproduction: use the stored seeds instead of random ones.
-    randomSeeds[genModel].clear();
+    drafts[genModel] = fixedSpec(genModel, $state.snapshot(activeSameModel.params));
   }
 
   // ---------------------------------------------------------------- parameter files
@@ -122,9 +112,9 @@
   let paramInput = $state<HTMLInputElement>();
 
   function exportParams() {
-    if (!genModel || !values) return;
-    const file = toParameterFile(genModel, $state.snapshot(values) as ParamValues);
-    downloadText(JSON.stringify(file, null, 2), `${safeFileName(label || genModel.toLowerCase())}.params.json`, 'application/json');
+    if (!genModel || !snapshot) return;
+    const name = workspace.activeDataset?.name ?? genModel.toLowerCase();
+    downloadText(JSON.stringify(toSpecFile(genModel, snapshot), null, 2), `${safeFileName(name)}.${genModel.toLowerCase()}.params.json`, 'application/json');
   }
 
   async function importParams(e: Event) {
@@ -133,12 +123,10 @@
     input.value = '';
     if (!file) return;
     try {
-      const parsed = parseParameterFile(JSON.parse(await file.text()), genModel ?? 'GIRG');
-      forms[parsed.model] = { ...forms[parsed.model], ...parsed.params } as ParamValues;
-      randomSeeds[parsed.model].clear();
+      const parsed = parseSpecFile(JSON.parse(await file.text()), genModel ?? 'GIRG');
+      drafts[parsed.model] = parsed.spec;
       if (parsed.model !== model) onmodelchange(parsed.model);
-      const n = Object.keys(parsed.params).length;
-      workspace.notify(n ? 'success' : 'error', n ? `Loaded ${n} parameter(s) from ${file.name}.` : `${file.name} contains no known parameters.`);
+      workspace.notify(parsed.count ? 'success' : 'error', parsed.count ? `Loaded parameters from ${file.name} – press Generate to apply.` : `${file.name} contains no known parameters.`);
     } catch (err) {
       workspace.notify('error', `Could not read ${file.name}: ${(err as Error).message}`);
     }
@@ -148,18 +136,7 @@
 
   let importFile = $state<File | null>(null);
   let importDim = $state<2 | 3>(2);
-
-  function setInfinity(p: ParamDef, on: boolean) {
-    if (!genModel) return;
-    forms[genModel][p.key] = on ? Infinity : Math.max(2, (p.min ?? 0) + 1);
-  }
-
-  function setNumber(key: string, raw: string) {
-    if (!genModel) return;
-    forms[genModel][key] = raw.trim() === '' ? NaN : Number(raw);
-  }
-
-  const numberValue = (v: number | boolean | undefined) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
+  let importLabel = $state('');
 </script>
 
 <aside class="panel-col">
@@ -171,97 +148,77 @@
     {/each}
   </div>
 
-  {#if def && values && genModel}
+  {#if def && draft && genModel && validation}
     <div class="scroll">
       <h3>{def.name}</h3>
       <p class="muted small desc">{def.description}</p>
+      <p class="muted small desc">
+        Give each parameter a single value or a range. <b>Generate</b> makes the {genModel} graphs of the data set
+        “{workspace.activeDataset?.name}” match all combinations – unchanged ones are kept.
+      </p>
 
       <form class="fields" onsubmit={(e) => { e.preventDefault(); void generate(); }}>
         {#each def.params as p (p.key)}
-          {@const err = errors[p.key]}
-          {@const isRandom = p.kind === 'seed' && randomSeeds[genModel].has(p.key)}
-          {#if p.kind === 'bool'}
-            <label class="check" title={p.help}>
-              <input type="checkbox" checked={values[p.key] as boolean} onchange={(e) => (forms[genModel][p.key] = e.currentTarget.checked)} />
-              {p.label}
-            </label>
-          {:else}
-            <div class="field" title={p.help}>
-              <div class="field-head">
-                <label for={`p-${p.key}`}>{p.label} <span class="sym">{p.symbol}</span></label>
-                {#if p.allowInfinity}
-                  <label class="inline"><input type="checkbox" checked={values[p.key] === Infinity} onchange={(e) => setInfinity(p, e.currentTarget.checked)} /> ∞</label>
-                {/if}
-                {#if p.kind === 'seed'}
-                  <label class="inline">
-                    <input type="checkbox" checked={isRandom} onchange={(e) => (e.currentTarget.checked ? randomSeeds[genModel].add(p.key) : randomSeeds[genModel].delete(p.key))} />
-                    random
-                  </label>
-                {/if}
-              </div>
-              {#if p.allowInfinity && values[p.key] === Infinity}
-                <input id={`p-${p.key}`} value="∞ (threshold model)" disabled />
-              {:else}
-                <input
-                  id={`p-${p.key}`}
-                  type="number"
-                  inputmode="decimal"
-                  step={p.kind === 'float' ? (p.step ?? 'any') : 1}
-                  min={p.min}
-                  max={p.max}
-                  disabled={isRandom}
-                  placeholder={isRandom ? 'random' : ''}
-                  value={isRandom ? '' : numberValue(values[p.key])}
-                  oninput={(e) => setNumber(p.key, e.currentTarget.value)}
-                  aria-invalid={!!err && !isRandom}
-                  aria-describedby={err ? `e-${p.key}` : undefined}
-                />
-              {/if}
-              {#if err && !isRandom}<span class="error-text" id={`e-${p.key}`}>{err}</span>{/if}
-            </div>
-          {/if}
+          <ParamSpecField
+            def={p}
+            spec={draft.params[p.key]}
+            random={draft.randomSeeds.includes(p.key)}
+            error={validation.errors[p.key]}
+            onchange={(s) => setParam(p.key, s)}
+            onrandom={(on) => setRandom(p.key, on)}
+          />
         {/each}
 
-        <div class="field">
-          <label for="graph-label">Name <span class="muted small">(optional)</span></label>
-          <input id="graph-label" placeholder="auto" bind:value={label} />
+        <div class="reps">
+          <label for="reps">Repetitions per combination</label>
+          <NumberInput id="reps" value={draft.repetitions} onvalue={(v) => genModel && (drafts[genModel].repetitions = v)} min={1} max={100} step={1} aria-invalid={!!validation.errors.__repetitions} />
+        </div>
+        {#if validation.errors.__repetitions}<span class="error-text">{validation.errors.__repetitions}</span>{/if}
+
+        <div class="summary">
+          {#if valid && plan}
+            <div class="total">
+              <b>{validation.combinations.toLocaleString()}</b> combination{validation.combinations === 1 ? '' : 's'}
+              {#if draft.repetitions > 1}× {draft.repetitions} = <b>{plan.combos.length.toLocaleString()}</b> graphs{/if}
+            </div>
+            <div class="diff">
+              <span class="add">+{plan.create.length} new</span>
+              <span class="keep">{plan.keep.length} kept</span>
+              <span class="del">−{plan.remove.length} removed</span>
+            </div>
+            {#if otherModelGraphs}<div class="muted small">{otherModelGraphs} graph(s) of other models stay untouched.</div>{/if}
+            {#if maxEdges > 5_000_000}<div class="warning small">Largest graph ≈ {(maxEdges / 1e6).toFixed(1)} M edges – may be slow.</div>{/if}
+          {:else if validation.global}
+            <span class="error-text">{validation.global}</span>
+          {:else}
+            <span class="error-text">Please fix the highlighted parameters.</span>
+          {/if}
         </div>
 
-        <details bind:open={advancedOpen}>
-          <summary>Series &amp; repetitions</summary>
-          <label class="check"><input type="checkbox" bind:checked={sweepEnabled} /> Sweep a parameter</label>
-          {#if sweepEnabled}
-            <div class="sweep">
-              <select bind:value={sweepKey} aria-label="Parameter to sweep">
-                {#each sweepable as p (p.key)}<option value={p.key}>{p.label}</option>{/each}
-              </select>
-              <div class="row3">
-                <label>from <input type="number" step="any" bind:value={sweepFrom} /></label>
-                <label>to <input type="number" step="any" bind:value={sweepTo} /></label>
-                <label>steps <input type="number" min="2" max="200" bind:value={sweepSteps} /></label>
-              </div>
-              {#if sweepError}<span class="error-text">{sweepError}</span>{/if}
-            </div>
+        <button type="submit" class="primary generate" disabled={!valid || !!workspace.job || (changes === 0 && !dirty)}>
+          {#if workspace.job}
+            <span class="spinner"></span> Working…
+          {:else if changes === 0 && !dirty}
+            ✓ Up to date
+          {:else if changes === 0}
+            Apply
+          {:else}
+            Generate ({plan ? `+${plan.create.length}` : ''}{plan?.remove.length ? ` / −${plan.remove.length}` : ''})
           {/if}
-          <label class="reps">Repetitions per setting <input type="number" min="1" max="100" bind:value={repetitions} /></label>
-          {#if repError}<span class="error-text">{repError}</span>{/if}
-          <p class="muted small">Random seeds are re-drawn for every graph, so repetitions give independent samples.</p>
-        </details>
-
-        {#if edgeEstimate > 5_000_000}
-          <p class="warning small">≈ {(edgeEstimate / 1e6).toFixed(1)} M edges expected – generation and drawing may be slow.</p>
-        {/if}
-
-        <button type="submit" class="primary generate" disabled={!canGenerate}>
-          {#if workspace.job}<span class="spinner"></span> Working…{:else}Generate{totalGraphs > 1 ? ` ${totalGraphs} graphs` : ''}{/if}
         </button>
+        {#if dirty && applied}
+          <button type="button" class="link" onclick={revert}>Discard changes (back to applied parameters)</button>
+        {/if}
       </form>
 
       <div class="secondary">
+        <button onclick={() => generate(true)} disabled={!valid || !!workspace.job || !plan?.combos.length} title="Regenerate every graph of this spec with new random seeds">Resample all</button>
+        <button onclick={reset}>Reset to defaults</button>
         <button onclick={() => paramInput?.click()}>Import params</button>
-        <button onclick={exportParams} disabled={hasErrors}>Export params</button>
-        <button onclick={reset}>Reset</button>
-        <button onclick={loadFromActive} disabled={!activeSameModel} title="Copy the exact parameters and seeds of the graph shown on the right">Use current graph</button>
+        <button onclick={exportParams}>Export params</button>
+        <button class="wide" onclick={loadFromActive} disabled={!activeSameModel} title="Fix all parameters and seeds to those of the graph shown on the right">
+          Use parameters of current graph
+        </button>
         <input bind:this={paramInput} type="file" accept=".json,application/json" hidden onchange={importParams} />
       </div>
     </div>
@@ -272,7 +229,7 @@
         Edge list with one edge per line (<code>u v</code>, separated by whitespace, comma or semicolon). Comments start with
         <code>#</code> or <code>%</code>. Node ids may be arbitrary; self-loops and duplicate edges are removed. A layout is computed with WEmbed.
       </p>
-      <form class="fields" onsubmit={(e) => { e.preventDefault(); if (importFile) void workspace.importFile(importFile, importDim, label); }}>
+      <form class="fields" onsubmit={(e) => { e.preventDefault(); if (importFile) void workspace.importFile(importFile, importDim, importLabel); }}>
         <div class="field">
           <label for="import-file">File</label>
           <input id="import-file" type="file" accept=".txt,.edges,.edgelist,.el,.csv,.tsv,.mtx" onchange={(e) => (importFile = e.currentTarget.files?.[0] ?? null)} />
@@ -286,7 +243,7 @@
         </div>
         <div class="field">
           <label for="import-label">Name <span class="muted small">(optional)</span></label>
-          <input id="import-label" placeholder="file name" bind:value={label} />
+          <input id="import-label" placeholder="file name" bind:value={importLabel} />
         </div>
         <button type="submit" class="primary generate" disabled={!importFile || !!workspace.job}>
           {#if workspace.job}<span class="spinner"></span> Working…{:else}Import{/if}
@@ -358,106 +315,72 @@
   }
 
   .field > label,
-  .field-head > label:first-child {
+  .reps label {
     font-size: 0.85rem;
     font-weight: 600;
   }
 
-  .field-head {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-  }
-
-  .field-head > label:first-child {
-    flex: 1;
-  }
-
-  .sym {
-    font-family: var(--mono);
-    font-weight: 400;
-    font-size: 0.78rem;
-    color: var(--text-muted);
-  }
-
-  .inline,
-  .check {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    font-size: 0.82rem;
-    cursor: pointer;
-  }
-
-  .check {
-    font-size: 0.88rem;
-  }
-
-  details {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 0.5rem 0.65rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-  }
-
-  details[open] {
-    padding-bottom: 0.65rem;
-  }
-
-  details > :not(summary) {
-    margin-top: 0.5rem;
-  }
-
-  summary {
-    cursor: pointer;
-    font-weight: 600;
-    font-size: 0.88rem;
-  }
-
-  .sweep {
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-  }
-
-  .row3 {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 0.35rem;
-  }
-
-  .row3 input,
-  .sweep select {
-    width: 100%;
-  }
-
-  .row3 label,
   .reps {
     display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding-top: 0.6rem;
+    border-top: 1px solid var(--border);
+  }
+
+  .reps :global(input) {
+    width: 5rem;
+  }
+
+  .summary {
+    display: flex;
     flex-direction: column;
-    font-size: 0.78rem;
+    gap: 0.3rem;
+    font-size: 0.88rem;
+  }
+
+  .diff {
+    display: flex;
+    gap: 0.75rem;
+    font-size: 0.82rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .add {
+    color: var(--success);
+  }
+
+  .keep {
     color: var(--text-muted);
-    gap: 0.15rem;
   }
 
-  .reps input {
-    width: 6rem;
-  }
-
-  details p {
-    margin: 0.4rem 0 0;
+  .del {
+    color: var(--danger);
   }
 
   .warning {
     color: var(--warning);
-    margin: 0;
   }
 
   .generate {
     padding: 0.65rem;
     font-size: 1rem;
+  }
+
+  .link {
+    background: none;
+    border: none;
+    color: var(--accent);
+    font-size: 0.8rem;
+    padding: 0;
+    text-align: left;
+    white-space: normal;
+  }
+
+  .link:hover:not(:disabled) {
+    background: none;
+    text-decoration: underline;
   }
 
   .secondary {
@@ -471,5 +394,9 @@
   .secondary button {
     font-size: 0.82rem;
     padding: 0.35rem 0.4rem;
+  }
+
+  .secondary .wide {
+    grid-column: span 2;
   }
 </style>

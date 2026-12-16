@@ -1,5 +1,6 @@
 import { MODELS, MODEL_IDS, type ModelDef } from '../models';
 import type { ParamValues } from '../types';
+import { fixedSpec, specFromJSON, specToJSON, type ModelSpec } from '../spec';
 
 /** JSON format used for exporting / importing generator parameters. */
 export interface ParameterFile {
@@ -69,4 +70,34 @@ export function parseParameterFile(
     else if (def.kind !== 'bool' && (v === 'Infinity' || v === 'inf')) params[def.key] = Infinity;
   }
   return { model, params };
+}
+
+// ---------------------------------------------------------------- version 2: full generation spec (ranges)
+
+
+export interface SpecFile {
+  format: 'iceberg-params';
+  version: 2;
+  model: ModelDef['id'];
+  spec: unknown;
+}
+
+export function toSpecFile(model: ModelDef['id'], spec: ModelSpec): SpecFile {
+  return { format: 'iceberg-params', version: 2, model, spec: specToJSON(spec) };
+}
+
+/**
+ * Reads a parameter file of any version. Version 1 and legacy files contain
+ * single values; they become a spec with all parameters (and seeds) fixed.
+ */
+export function parseSpecFile(json: unknown, fallbackModel: ModelDef['id']): { model: ModelDef['id']; spec: ModelSpec; count: number } {
+  const obj = json as Record<string, unknown> | null;
+  if (obj && typeof obj === 'object' && !Array.isArray(obj) && obj.format === 'iceberg-params' && obj.version === 2) {
+    if (!MODEL_IDS.includes(obj.model as ModelDef['id'])) throw new Error(`Unknown model "${String(obj.model)}".`);
+    const model = obj.model as ModelDef['id'];
+    const spec = specFromJSON(model, obj.spec);
+    return { model, spec, count: Object.keys((obj.spec as { params?: object })?.params ?? {}).length };
+  }
+  const { model, params } = parseParameterFile(json, fallbackModel);
+  return { model, spec: fixedSpec(model, params), count: Object.keys(params).length };
 }

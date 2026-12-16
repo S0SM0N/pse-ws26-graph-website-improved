@@ -44,7 +44,12 @@ docker run --rm -v "$PWD":/app iceberg-wasm
 
 ### Neue Funktionen
 - **Web Worker**: Generierung, Layout (WEmbed), Eigenschaften und Datei-Parsing laufen im Hintergrund – die UI friert nicht ein, Jobs sind abbrechbar.
-- **Parameter-Sweeps & Wiederholungen**: z. B. `n` von 1 000 bis 100 000 in 10 Schritten, je 5 Wiederholungen.
+- **Deklarative Generierung mit Parameter-Ranges**: Jeder Parameter ist entweder ein fester Wert oder eine Range
+  (von, bis, Steps, Skala `lin` / `log` / `hyp` = gleichmäßig in 1/x); Bool-Parameter können „both“ sein.
+  Der Datensatz enthält das kartesische Produkt aller Werte × Wiederholungen. **Generate** gleicht den Datensatz
+  mit der Spezifikation ab: unveränderte Kombinationen bleiben, weggefallene werden gelöscht, nur neue werden
+  berechnet (Vorschau „+neu / behalten / −entfernt“). **Resample all** zieht alle Zufalls-Seeds neu.
+  Die angewandte Spezifikation wird pro Datensatz und Modell gespeichert und als JSON (Version 2) exportiert.
 - **Eigenschaften**: Min/Max/Durchschnittsgrad, Dichte, Komponenten, größte Komponente, isolierte Knoten, Durchmesser, Dreiecke, globales & lokales Clustering, Gradverteilung.
 - **Tabelle**: Spalten wählbar, sortierbar, eigene Formel-Spalten mit Live-Validierung (`log`, `ln`, `sqrt`, `abs`, `exp`, `pi`, `e`), CSV-Export.
 - **Plots**: beliebige Eigenschaft gegen beliebige Eigenschaft (lin/log), Gradverteilung (PDF/CCDF, log-log); Klick auf Punkt wählt den Graphen.
@@ -60,6 +65,7 @@ src/
   components/   DatasetSidebar, GeneratorPanel, GraphView, GraphCanvas, TableView, PlotView, Toasts
   lib/
     models.ts            Parameter-Schemas aller Modelle (Formular, Validierung, Export)
+    spec.ts              Ranges (lin/log/hyp), kartesisches Produkt, Kombinations-Schlüssel
     properties.ts        Tabellenspalten / Formelsymbole
     formula.ts           Parser + Auswertung für eigene Spalten
     generators/          rgg.ts (TS), wasm.ts (GIRG/HRG/WEmbed)

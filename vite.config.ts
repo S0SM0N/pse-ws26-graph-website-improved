@@ -3,6 +3,8 @@ import { defineConfig } from 'vitest/config'
 
 // https://vite.dev/config/
 export default defineConfig({
+  // GitHub Pages serves the app from /<repo>/; set BASE_PATH there (see .github/workflows/pages.yml).
+  base: process.env.BASE_PATH ?? '/',
   plugins: [svelte()],
   worker: {
     // The graph worker imports ES-module builds of the Emscripten glue code.

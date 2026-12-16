@@ -4,7 +4,7 @@
 
 <div class="home">
   <section class="hero">
-    <img src="/iceberg.png" alt="ICEBERG logo" />
+    <img src={`${import.meta.env.BASE_URL}iceberg.png`} alt="ICEBERG logo" />
     <div>
       <h1>Build and explore random graphs – right in your browser.</h1>
       <p class="muted">

@@ -60,6 +60,10 @@ export interface GraphMeta {
   generationMs: number;
   stats: GraphStats | null;
   statsError?: string;
+  /** Identity of the parameter combination this graph was generated for (see spec.ts). */
+  specKey?: string;
+  /** Label was generated automatically (and may be updated when the spec changes). */
+  autoLabel?: boolean;
 }
 
 export interface Dataset {
@@ -67,6 +71,11 @@ export interface Dataset {
   name: string;
   createdAt: number;
   graphs: GraphMeta[];
+  /**
+   * Last applied generation spec per model (JSON form, see `specToJSON`).
+   * The generated graphs of that model are exactly the expansion of this spec.
+   */
+  specs?: Partial<Record<Exclude<GraphModel, 'IMPORT'>, unknown>>;
 }
 
 /** A fully resolved generation request (seeds already fixed). */

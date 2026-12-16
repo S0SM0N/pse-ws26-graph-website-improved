@@ -1,16 +1,24 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { db } from './db';
 import { graphWorker } from '../worker/client';
-import { describeParams, MODELS, resolveRequest, type ModelDef } from '../models';
+import { formatParam, MODELS, resolveRequest } from '../models';
+import { expandSpec, specFromJSON, specToJSON, varyingKeys, type Combo, type GenModel, type ModelSpec } from '../spec';
 import type { Dataset, GraphData, GraphMeta, ParamValues } from '../types';
 
 const uid = (prefix: string) => `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
-export interface Sweep {
-  key: string;
-  from: number;
-  to: number;
-  steps: number;
+export interface GenerationPlan {
+  combos: Combo[];
+  keep: GraphMeta[];
+  remove: GraphMeta[];
+  create: Combo[];
+}
+
+/** `GIRG n=1000 ple=2.5 #2` – lists the varying parameters (or all if nothing varies). */
+function autoLabel(model: GenModel, params: ParamValues, varying: string[], rep: number | null): string {
+  const defs = MODELS[model].params.filter((p) => (varying.length ? varying.includes(p.key) : p.kind !== 'seed' && p.kind !== 'bool'));
+  const parts = defs.map((p) => `${p.symbol}=${formatParam(params[p.key])}`);
+  return `${model} ${parts.join(' ')}${rep !== null ? ` #${rep + 1}` : ''}`;
 }
 
 export interface Toast {
@@ -151,7 +159,7 @@ class Workspace {
     while (this.cache.size > 6) this.cache.delete(this.cache.keys().next().value!);
   }
 
-  private async addGraph(datasetId: string, meta: GraphMeta, data: GraphData) {
+  private async addGraph(datasetId: string, meta: GraphMeta, data: GraphData, activate = true) {
     const ds = this.datasets.find((d) => d.id === datasetId);
     if (!ds) throw new Error('Data set no longer exists');
     this.remember(meta.id, data);
@@ -167,7 +175,7 @@ class Workspace {
     }
     ds.graphs.push(meta);
     await this.persist(ds);
-    if (this.activeDatasetId === datasetId) this.activeGraphId = meta.id;
+    if (activate && this.activeDatasetId === datasetId) this.activeGraphId = meta.id;
     void this.computeStats(meta.id);
   }
 
@@ -175,6 +183,7 @@ class Workspace {
     const hit = this.findGraph(id);
     if (!hit || !label.trim()) return;
     hit.graph.label = label.trim();
+    hit.graph.autoLabel = false;
     void this.persist(hit.ds);
   }
 
@@ -215,60 +224,97 @@ class Workspace {
   // -------------------------------------------------------------- generation
 
   /**
-   * Generates one graph per sweep step and repetition into the active data set.
-   * Seeds marked random are re-drawn for every single graph.
+   * Compares the graphs of `model` in a data set with the expansion of `spec`:
+   * graphs whose combination is still wanted are kept, all others removed,
+   * and missing combinations have to be created.
    */
-  async generate(
-    model: ModelDef['id'],
-    values: ParamValues,
-    randomSeeds: ReadonlySet<string>,
-    { sweep, repetitions = 1, label }: { sweep?: Sweep; repetitions?: number; label?: string } = {},
-  ) {
+  plan(datasetId: string | null, model: GenModel, spec: ModelSpec, resample = false): GenerationPlan {
+    const combos = expandSpec(model, spec);
+    const ds = this.datasets.find((d) => d.id === datasetId);
+    const existing = ds?.graphs.filter((g) => g.model === model) ?? [];
+    const wanted = new Set(combos.map((c) => c.key));
+    const byKey = new Map<string, GraphMeta>();
+    if (!resample) for (const g of existing) if (g.specKey && wanted.has(g.specKey) && !byKey.has(g.specKey)) byKey.set(g.specKey, g);
+    const kept = new Set(byKey.values());
+    return {
+      combos,
+      keep: [...kept],
+      remove: existing.filter((g) => !kept.has(g)),
+      create: combos.filter((c) => !byKey.has(c.key)),
+    };
+  }
+
+  /** The spec last applied to a data set for a model, if any. */
+  appliedSpec(datasetId: string | null, model: GenModel): ModelSpec | undefined {
+    const raw = this.datasets.find((d) => d.id === datasetId)?.specs?.[model];
+    return raw ? specFromJSON(model, raw) : undefined;
+  }
+
+  /**
+   * Declarative generation: afterwards the graphs of `model` in the active data
+   * set are exactly the cartesian product described by `spec`. Unchanged
+   * combinations are reused unless `resample` is set.
+   */
+  async apply(model: GenModel, spec: ModelSpec, { resample = false } = {}) {
     const datasetId = this.activeDatasetId ?? this.createDataset('Data set').id;
-    const steps = sweep ? Math.max(1, sweep.steps) : 1;
-    const total = steps * repetitions;
-    const sweepDef = sweep ? MODELS[model].params.find((p) => p.key === sweep.key) : undefined;
+    const plan = this.plan(datasetId, model, spec, resample);
+    const varying = varyingKeys(model, spec);
+    const order = new Map(plan.combos.map((c, i) => [c.key, i]));
+    const random = new Set(spec.randomSeeds);
 
     this.cancelRequested = false;
     let done = 0;
     try {
-      for (let s = 0; s < steps && !this.cancelRequested; s++) {
-        const stepValues = { ...values };
-        if (sweep && sweepDef) {
-          const t = steps === 1 ? 0 : s / (steps - 1);
-          let v = sweep.from + t * (sweep.to - sweep.from);
-          if (sweepDef.kind === 'int' || sweepDef.kind === 'seed') v = Math.round(v);
-          stepValues[sweep.key] = v;
-        }
-        for (let r = 0; r < repetitions && !this.cancelRequested; r++) {
-          this.job = total > 1 ? `Generating graph ${done + 1} / ${total}` : `Generating ${model}…`;
-          this.jobProgress = total > 1 ? done / total : null;
-          const req = resolveRequest(model, stepValues, randomSeeds);
-          const res = await graphWorker.call({ type: 'generate', req });
-          const ds = this.datasets.find((d) => d.id === datasetId);
-          const index = (ds?.graphs.length ?? 0) + 1;
-          const meta: GraphMeta = {
-            id: uid('g'),
-            label: label?.trim() ? (total > 1 ? `${label.trim()} ${done + 1}` : label.trim()) : `${model} #${index} (${describeParams(model, req.params)})`,
-            model,
-            params: req.params,
-            n: res.data.positions.length / res.dimension,
-            m: res.data.edges.length / 2,
-            dimension: res.dimension,
-            torus: res.torus,
-            hyperbolic: res.hyperbolic,
-            createdAt: Date.now(),
-            generationMs: res.generationMs,
-            stats: null,
-          };
-          await this.addGraph(datasetId, meta, res.data);
-          done++;
-        }
+      if (plan.remove.length) await this.deleteGraphs(plan.remove.map((g) => g.id));
+
+      for (const combo of plan.create) {
+        if (this.cancelRequested) break;
+        this.job = `Generating graph ${done + 1} / ${plan.create.length}`;
+        this.jobProgress = plan.create.length > 1 ? done / plan.create.length : null;
+        const req = resolveRequest(model, combo.values, random);
+        const res = await graphWorker.call({ type: 'generate', req });
+        const meta: GraphMeta = {
+          id: uid('g'),
+          label: autoLabel(model, req.params, varying, spec.repetitions > 1 ? combo.rep : null),
+          model,
+          params: req.params,
+          n: res.data.positions.length / res.dimension,
+          m: res.data.edges.length / 2,
+          dimension: res.dimension,
+          torus: res.torus,
+          hyperbolic: res.hyperbolic,
+          createdAt: Date.now(),
+          generationMs: res.generationMs,
+          stats: null,
+          specKey: combo.key,
+          autoLabel: true,
+        };
+        await this.addGraph(datasetId, meta, res.data, done === 0 && !this.activeGraph);
+        done++;
       }
-      if (this.cancelRequested) this.notify('info', `Stopped after ${done} graph(s).`);
-      else if (total > 1) this.notify('success', `Generated ${total} graphs.`);
+
+      const ds = this.datasets.find((d) => d.id === datasetId);
+      if (ds) {
+        // Order the model's graphs like the spec (parameter order, then repetition).
+        const others = ds.graphs.filter((g) => g.model !== model);
+        const mine = ds.graphs.filter((g) => g.model === model).sort((a, b) => (order.get(a.specKey!) ?? 1e9) - (order.get(b.specKey!) ?? 1e9));
+        // Keep automatic labels in sync with what varies in the current spec.
+        for (const g of mine) {
+          if (!g.autoLabel) continue;
+          const rep = Number(/\|rep=(\d+)$/.exec(g.specKey ?? '')?.[1] ?? 0);
+          g.label = autoLabel(model, g.params, varying, spec.repetitions > 1 ? rep : null);
+        }
+        ds.graphs = [...others, ...mine];
+        if (!this.cancelRequested) ds.specs = { ...(ds.specs ?? {}), [model]: specToJSON(spec) };
+        if (!this.activeGraph) this.activeGraphId = mine[0]?.id ?? null;
+        await this.persist(ds);
+      }
+
+      const summary = `${done} generated, ${plan.keep.length} kept, ${plan.remove.length} removed`;
+      if (this.cancelRequested) this.notify('info', `Stopped – ${summary}. Press Generate again to continue.`);
+      else this.notify('success', plan.create.length + plan.remove.length === 0 ? 'Already up to date.' : `Done: ${summary}.`);
     } catch (e) {
-      if ((e as Error).message === 'Cancelled') this.notify('info', `Cancelled after ${done} graph(s).`);
+      if ((e as Error).message === 'Cancelled') this.notify('info', `Cancelled after ${done} graph(s). Press Generate again to continue.`);
       else this.notify('error', `Generation failed: ${(e as Error).message}`);
     } finally {
       this.job = null;

@@ -97,7 +97,7 @@
 <style>
   .workspace {
     display: grid;
-    grid-template-columns: 250px 310px minmax(0, 1fr);
+    grid-template-columns: 240px 340px minmax(0, 1fr);
     height: 100%;
     min-height: 0;
   }
@@ -169,7 +169,7 @@
 
   @media (max-width: 1100px) {
     .workspace {
-      grid-template-columns: 210px 280px minmax(0, 1fr);
+      grid-template-columns: 200px 310px minmax(0, 1fr);
     }
   }
 

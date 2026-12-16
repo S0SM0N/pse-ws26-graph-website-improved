@@ -44,3 +44,22 @@ describe('parameter files', () => {
     expect(() => parseParameterFile({ format: 'iceberg-params', model: 'XYZ' }, 'GIRG')).toThrow();
   });
 });
+
+import { parseSpecFile, toSpecFile } from './params';
+import { defaultSpec } from '../spec';
+
+describe('spec files', () => {
+  it('round-trips a spec with ranges', () => {
+    const spec = defaultSpec('HRG');
+    spec.params.alpha = { mode: 'range', from: 0.6, to: 0.9, steps: 4, scale: 'hyp' };
+    spec.repetitions = 3;
+    const back = parseSpecFile(JSON.parse(JSON.stringify(toSpecFile('HRG', spec))), 'GIRG');
+    expect(back.model).toBe('HRG');
+    expect(back.spec).toEqual(spec);
+  });
+  it('turns version 1 files into a fixed spec', () => {
+    const r = parseSpecFile({ format: 'iceberg-params', version: 1, model: 'RGG', params: { n: 77, seed: 3 } }, 'GIRG');
+    expect(r.spec.params.n).toEqual({ mode: 'fixed', value: 77 });
+    expect(r.spec.randomSeeds).toEqual([]);
+  });
+});
